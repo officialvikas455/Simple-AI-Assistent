@@ -155,7 +155,7 @@ while True:
                 "role": "tool",
                 "tool_call_id" : tool_call.id,
                 "content" : str(result),
-            })
+        })
 
     else:
         # Ran out of steps: The model never gave the final answer
