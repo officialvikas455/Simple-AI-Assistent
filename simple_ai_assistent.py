@@ -284,6 +284,17 @@ while True:
             f"with {len(messages) - 1} messages."
         )
         continue
+    
+    if command == "/help":
+        print(
+            "Available commands:\n"
+            "/new - Start a new chat\n"
+            "/chats - List saved chats\n"
+            "/resume - Resume a saved chat\n"
+            "/help - Show this help message\n"
+            "Type 'exit', 'quit', 'bye', or 'goodbye' to exit the assistant."
+        )
+        continue
 
     # Add user message to history
     messages.append({
