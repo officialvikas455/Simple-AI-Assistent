@@ -1,31 +1,23 @@
+import asyncio
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 # Third Party Imports
-from openai import OpenAI
+from openai import AsyncOpenAI
 from dotenv import load_dotenv
 
 # Local imports
+from mcp_client import MCPManager
 from memory import list_chats, load_chat, save_chat
-from tools import TOOLS, run_tool
 from Utilities.utilities import log
 
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
-# ============================================
-# Environment Configuration
-# ============================================
-
-load_dotenv()  # Loads variables from the .env file
-
-client = OpenAI(
+client = AsyncOpenAI(
     base_url=os.getenv("BASE_URL"),
     api_key=os.getenv("API_KEY"),
 )
-
-
-# ============================================
-# Conversation Configuration
-# ============================================
 
 MAX_STEPS = 5  # Maximum tool-calling rounds per user question
 
@@ -34,8 +26,8 @@ SYSTEM_MESSAGE = {
     "content": (
         "You are a helpful, humble assistant for Zorvex Technologies employees. "
         "Answer general questions (programming, science, advice) from your own knowledge. "
-        "Use get_current_time, get_city_weather and get_user_city only for the current time, "
-        "the weather, or the user's city. "
+        "Use current_time, calculate_sum, and get_city_weather when the user asks for "
+        "the current time, adding numbers, or city weather. "
         "For ANY question about Zorvex policies, benefits, leave, medical cover, HR, hiring, "
         "tech processes, incident reports or travel expenses, "
         "you MUST first call search_knowledge_base. "
@@ -48,24 +40,21 @@ SYSTEM_MESSAGE = {
     ),
 }
 
-messages = [SYSTEM_MESSAGE]
-chat_file_path = None  # None means a new chat that is not saved yet
-
 
 # ============================================
 # Streaming Chat Function
 # ============================================
 
-def stream_chat(history):
+async def stream_chat(history, tools):
     """
     Sends the history to the model and streams the reply.
     Returns (full_response, tool_calls_list).
     """
 
-    stream = client.chat.completions.create(
+    stream = await client.chat.completions.create(
         model=os.getenv("MODEL"),
         messages=history,
-        tools=TOOLS,
+        tools=tools or None,
         stream=True,
     )
 
@@ -74,7 +63,7 @@ def stream_chat(history):
     label_printed = False
 
     try:
-        for chunk in stream:
+        async for chunk in stream:
 
             if not chunk.choices:
                 continue
@@ -110,7 +99,7 @@ def stream_chat(history):
                 if tc.function and tc.function.arguments:
                     obj.function.arguments += tc.function.arguments
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         print("\n{Stopped By You}")
         calls = {}  # Discard partially received tool calls
         if full_response:
@@ -152,17 +141,17 @@ def build_tool_calls_payload(tool_calls):
 # Safe Tool Execution
 # ============================================
 
-def safe_run_tool(tool_call):
+async def safe_run_tool(mcp_manager, tool_call):
     """
-    Runs a tool and returns its result. If the tool raises,
+    Runs a tool via MCP and returns its result. If the tool raises,
     the error is returned as text so the model can recover
     instead of crashing the whole chat.
     """
 
     try:
-        return run_tool(tool_call)
+        return await mcp_manager.call_tool(tool_call)
     except Exception as e:
-        log(f"Tool '{tool_call.function.name}' failed: {e}")
+        log(f"Tool '{tool_call.function.name}' failed: {e}", level="ERROR")
         return f"Error running tool '{tool_call.function.name}': {e}"
 
 
@@ -180,189 +169,186 @@ def show_chats(chats):
 
 
 # ============================================
-# Resume Previous Conversation
+# Main Application Loop
 # ============================================
 
-existing_chats = list_chats()
+async def main():
+    messages = [SYSTEM_MESSAGE]
+    chat_file_path = None  # None means a new chat that is not saved yet
 
-if existing_chats:
+    async with MCPManager() as mcp_manager:
+        log(f"Total MCP tools ready: {len(mcp_manager.tools)}")
 
-    last_chat = existing_chats[0]
+        # Resume Previous Conversation
+        existing_chats = list_chats()
 
-    answer = input(
-        f"Continue from your last chat "
-        f"'{last_chat['title']}'? (y/n): "
-    )
-
-    if answer.strip().lower() == "y":
-
-        data = load_chat(last_chat["path"])
-
-        if data is None:
-            print(f"Could not load chat from '{last_chat['path']}'")
-
-        else:
-            messages = [SYSTEM_MESSAGE] + data["messages"]
-            chat_file_path = last_chat["path"]
-
-            print(
-                f"Resumed: last chat from '{chat_file_path}' "
-                f"with {len(messages) - 1} messages."
+        if existing_chats:
+            last_chat = existing_chats[0]
+            answer = await asyncio.to_thread(
+                input,
+                f"Continue from your last chat '{last_chat['title']}'? (y/n): ",
             )
 
+            if answer.strip().lower() == "y":
+                data = load_chat(last_chat["path"])
 
-# ============================================
-# Main Chat Loop
-# ============================================
+                if data is None:
+                    print(f"Could not load chat from '{last_chat['path']}'")
+                else:
+                    messages = [SYSTEM_MESSAGE] + data["messages"]
+                    chat_file_path = last_chat["path"]
+                    print(
+                        f"Resumed: last chat from '{chat_file_path}' "
+                        f"with {len(messages) - 1} messages."
+                    )
 
-while True:
+        # Main Chat Loop
+        while True:
+            user_input = await asyncio.to_thread(input, "\n👦🏻 VG: ")
 
-    user_input = input("\n👦🏻 VG: ")
+            # Exit conditions
+            if user_input.strip().lower() in ["exit", "quit", "bye", "goodbye"]:
+                break
 
-    # Exit conditions
-    if user_input.strip().lower() in ["exit", "quit", "bye", "goodbye"]:
-        break
+            # Ignore empty input
+            if not user_input.strip():
+                continue
 
-    # Ignore empty input
-    if not user_input.strip():
-        continue
+            # Commands: /new, /chats, /resume, /help (any capitalisation)
+            command = user_input.strip().lower()
 
-    # Commands: /new, /chats, /resume (any capitalisation)
-    command = user_input.strip().lower()
+            if command == "/new":
+                messages = [SYSTEM_MESSAGE]
+                chat_file_path = None
+                print("Started a new chat. The old one is still saved.")
+                continue
 
-    if command == "/new":
-        messages = [SYSTEM_MESSAGE]
-        chat_file_path = None
-        print("Started a new chat. The old one is still saved.")
-        continue
+            if command == "/chats":
+                chats = list_chats()
+                if chats:
+                    print("Saved Chats:")
+                    show_chats(chats)
+                else:
+                    print("No saved chats found.")
+                continue
 
-    if command == "/chats":
-        chats = list_chats()
-        if chats:
-            print("Saved Chats:")
-            show_chats(chats)
-        else:
-            print("No saved chats found.")
-        continue
+            if command == "/resume":
+                chats = list_chats()
+                if not chats:
+                    print("No saved chats found.")
+                    continue
 
-    if command == "/resume":
-        chats = list_chats()
-        if not chats:
-            print("No saved chats found.")
-            continue
+                show_chats(chats)
 
-        show_chats(chats)
+                raw = (
+                    await asyncio.to_thread(
+                        input,
+                        "Enter the number of the chat to resume (Press Enter to cancel): ",
+                    )
+                ).strip()
 
-        raw = input(
-            "Enter the number of the chat to resume (Press Enter to cancel): "
-        ).strip()
+                if not raw:
+                    continue  # Cancelled
 
-        if not raw:
-            continue  # Cancelled
+                try:
+                    choice = int(raw)
+                except ValueError:
+                    print("Invalid input. Please enter a number.")
+                    continue
 
-        try:
-            choice = int(raw)
-        except ValueError:
-            print("Invalid input. Please enter a number.")
-            continue
+                if not 1 <= choice <= len(chats):
+                    print("Invalid choice. Please enter a valid number.")
+                    continue
 
-        if not 1 <= choice <= len(chats):
-            print("Invalid choice. Please enter a valid number.")
-            continue
+                selected_chat = chats[choice - 1]
+                data = load_chat(selected_chat["path"])
 
-        selected_chat = chats[choice - 1]
-        data = load_chat(selected_chat["path"])
+                if data is None:
+                    print(f"Could not load chat from '{selected_chat['path']}'")
+                    continue
 
-        if data is None:
-            print(f"Could not load chat from '{selected_chat['path']}'")
-            continue
+                messages = [SYSTEM_MESSAGE] + data["messages"]
+                chat_file_path = selected_chat["path"]
+                print(
+                    f"Resumed chat from '{chat_file_path}' "
+                    f"with {len(messages) - 1} messages."
+                )
+                continue
 
-        messages = [SYSTEM_MESSAGE] + data["messages"]
-        chat_file_path = selected_chat["path"]
-        print(
-            f"Resumed chat from '{chat_file_path}' "
-            f"with {len(messages) - 1} messages."
-        )
-        continue
-    
-    if command == "/help":
-        print(
-            "Available commands:\n"
-            "/new - Start a new chat\n"
-            "/chats - List saved chats\n"
-            "/resume - Resume a saved chat\n"
-            "/help - Show this help message\n"
-            "Type 'exit', 'quit', 'bye', or 'goodbye' to exit the assistant."
-        )
-        continue
+            if command == "/help":
+                print(
+                    "Available commands:\n"
+                    "/new - Start a new chat\n"
+                    "/chats - List saved chats\n"
+                    "/resume - Resume a saved chat\n"
+                    "/help - Show this help message\n"
+                    "Type 'exit', 'quit', 'bye', or 'goodbye' to exit the assistant."
+                )
+                continue
 
-    # Add user message to history
-    messages.append({
-        "role": "user",
-        "content": user_input,
-    })
-
-    # ========================================
-    # Chained Tool Calling
-    # ========================================
-
-    for step in range(MAX_STEPS):
-
-        full_response, tool_calls = stream_chat(messages)
-
-        # No tool calls requested: this is the final answer
-        if not tool_calls:
-            break
-
-        log(
-            f"Step {step + 1}: model requested "
-            f"{len(tool_calls)} tool calls"
-        )
-
-        # Record the assistant's tool-call message
-        messages.append({
-            "role": "assistant",
-            "content": full_response or "",
-            "tool_calls": build_tool_calls_payload(tool_calls),
-        })
-
-        # Execute each tool and record its result
-        for tool_call in tool_calls:
-
-            result = safe_run_tool(tool_call)
-
+            # Add user message to history
             messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": str(result),
+                "role": "user",
+                "content": user_input,
             })
 
-    else:
-        # Ran out of steps: show a fallback message to the user
-        fallback = "Sorry, I could not finish this within the step limit."
+            # Chained Tool Calling
+            for step in range(MAX_STEPS):
+                full_response, tool_calls = await stream_chat(messages, mcp_manager.tools)
 
-        messages.append({
-            "role": "assistant",
-            "content": fallback,
-        })
+                # No tool calls requested: this is the final answer
+                if not tool_calls:
+                    break
 
-        print("🤖 Assistant: " + fallback)
+                log(
+                    f"Step {step + 1}: model requested "
+                    f"{len(tool_calls)} tool calls"
+                )
 
-        # messages[1:] = everything except the system message
-        chat_file_path = save_chat(chat_file_path, messages[1:])
-        continue
+                # Record the assistant's tool-call message
+                messages.append({
+                    "role": "assistant",
+                    "content": full_response or "",
+                    "tool_calls": build_tool_calls_payload(tool_calls),
+                })
 
-    # Add the final assistant message (skip if the reply was empty)
-    if full_response:
-        messages.append({
-            "role": "assistant",
-            "content": full_response,
-        })
-    else:
-        # Nothing was produced (e.g. interrupted before any text arrived).
-        # Remove the unanswered user message so history stays clean.
-        if messages and messages[-1]["role"] == "user":
-            messages.pop()
+                # Execute each tool and record its result
+                for tool_call in tool_calls:
+                    result = await safe_run_tool(mcp_manager, tool_call)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": str(result),
+                    })
+            else:
+                # Ran out of steps: show a fallback message to the user
+                fallback = "Sorry, I could not finish this within the step limit."
+                messages.append({
+                    "role": "assistant",
+                    "content": fallback,
+                })
+                print("🤖 Assistant: " + fallback)
+                chat_file_path = save_chat(chat_file_path, messages[1:])
+                continue
 
-    # messages[1:] = everything except the system message
-    chat_file_path = save_chat(chat_file_path, messages[1:])
+            # Add the final assistant message (skip if the reply was empty)
+            if full_response:
+                messages.append({
+                    "role": "assistant",
+                    "content": full_response,
+                })
+            else:
+                # Nothing was produced (e.g. interrupted before any text arrived).
+                # Remove the unanswered user message so history stays clean.
+                if messages and messages[-1]["role"] == "user":
+                    messages.pop()
+
+            # messages[1:] = everything except the system message
+            chat_file_path = save_chat(chat_file_path, messages[1:])
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nGoodbye!")

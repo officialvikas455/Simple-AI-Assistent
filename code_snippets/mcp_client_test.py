@@ -1,43 +1,62 @@
 
 import asyncio
+import os
 from pathlib import Path
-from fastmcp import Client
 
-SERVER_FILE = "mcp_servers/weatherServer.py"
+from fastmcp import Client
+from fastmcp.client.transports import PythonStdioTransport
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+SERVER_FILE = (
+    PROJECT_ROOT /
+    "mcp_servers" /
+    "knowledgeBase" /
+    "knowledgeBaseServer.py"
+)
+
 
 async def main():
 
-    async with Client(Path(SERVER_FILE)) as client:
+    env = os.environ.copy()
+
+    existing_path = env.get("PYTHONPATH", "")
+
+    env["PYTHONPATH"] = (
+        f"{PROJECT_ROOT}{os.pathsep}{existing_path}"
+        if existing_path
+        else str(PROJECT_ROOT)
+    )
+
+    transport = PythonStdioTransport(
+        script_path=str(SERVER_FILE),
+        env=env,
+        cwd=str(PROJECT_ROOT),
+    )
+
+    async with Client(transport) as client:
 
         tools = await client.list_tools()
 
-        print(f"{SERVER_FILE} has {len(tools)} tools\n")
+        print(f"Available tools: {len(tools)}\n")
 
         for tool in tools:
 
-            print("Tool Name          :", tool.name)
-            print("Tool Description   :", tool.description)
-            print("Input Schema       :", tool.input_schema)
+            print("Tool Name:", tool.name)
+            print("Description:", tool.description)
 
-            # Pass arguments according to the tool
-            if tool.name == "current_time":
-                arguments = {}
+            if tool.name == "search_knowledge_base":
 
-            elif tool.name == "get_city_weather":
-                arguments = {
-                    "city": "New York"
-                }
+                result = await client.call_tool(
+                    tool.name,
+                    {
+                        "query": "What is the company policy on remote work?"
+                    }
+                )
 
-            else:
-                continue
+                print("\nResult:")
+                print(result.data)
 
-            result = await client.call_tool(
-                tool.name,
-                arguments=arguments
-            )
-
-            print("Result             :", result.data)
-            print()
 
 if __name__ == "__main__":
     asyncio.run(main())
